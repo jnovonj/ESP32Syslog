@@ -1,8 +1,9 @@
 #######################################
-# Class (KEYWORD1)
+# Classes & Enums (KEYWORD1)
 #######################################
 ESP32Syslog	KEYWORD1
 SyslogSeverity	KEYWORD1
+SyslogProtocol	KEYWORD1
 
 #######################################
 # Methods (KEYWORD2)
@@ -10,6 +11,7 @@ SyslogSeverity	KEYWORD1
 begin	KEYWORD2
 send	KEYWORD2
 log	KEYWORD2
+vlog	KEYWORD2
 logX	KEYWORD2
 logA	KEYWORD2
 logC	KEYWORD2
@@ -19,10 +21,16 @@ logN	KEYWORD2
 logI	KEYWORD2
 logD	KEYWORD2
 processBuffer	KEYWORD2
+setAutoFlush	KEYWORD2
 setSerial	KEYWORD2
+setProcId	KEYWORD2
+setStructuredData	KEYWORD2
+setSequenceEnabled	KEYWORD2
+resetSequence	KEYWORD2
+getSequenceNumber	KEYWORD2
 
 #######################################
-# Macros (Also KEYWORD2)
+# Macros (KEYWORD2)
 #######################################
 SYSLOG_X	KEYWORD2
 SYSLOG_A	KEYWORD2
@@ -45,3 +53,5 @@ SYSLOG_WARN	LITERAL1
 SYSLOG_NOTICE	LITERAL1
 SYSLOG_INFO	LITERAL1
 SYSLOG_DEBUG	LITERAL1
+SYSLOG_PROTO_RFC3164	LITERAL1
+SYSLOG_PROTO_RFC5424	LITERAL1

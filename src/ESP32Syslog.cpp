@@ -1,248 +1,445 @@
+#include "ESP32Syslog.h"
 #include <WiFi.h>
-#include <ESP32Syslog.h>
 
-/**
- * Constructor: Initializes pointers and states
- */
-ESP32Syslog::ESP32Syslog() : _protocol(_SYSLOG_DEFAULT_PROTOCOL), _isInitialized(false), _serial_port(nullptr), _head(0), _tail(0), _count(0) {}
+ESP32Syslog::ESP32Syslog() {
+    _mutex = xSemaphoreCreateMutexStatic(&_mutexBuf);
+    _txMutex = xSemaphoreCreateMutexStatic(&_txMutexBuf);
+}
 
-/**
- * Initial configuration
- */
+void ESP32Syslog::copySanitizedField(char* dest, const char* src, size_t destSize) {
+    if (dest == nullptr || destSize == 0) return;
+
+    if (src == nullptr || src[0] == '\0') {
+        if (destSize >= 2) {
+            dest[0] = '-';
+            dest[1] = '\0';
+        } else {
+            dest[0] = '\0';
+        }
+        return;
+    }
+
+    size_t i = 0;
+    for (; i < destSize - 1 && src[i] != '\0'; ++i) {
+        unsigned char c = static_cast<unsigned char>(src[i]);
+        // RFC 5424 PRINTUSASCII requires visible ASCII (33..126) without spaces
+        dest[i] = (c > 32 && c < 127) ? static_cast<char>(c) : '_';
+    }
+    dest[i] = '\0';
+}
+
 void ESP32Syslog::begin(IPAddress serverIp, uint16_t port, const char* hostname, const char* appName, SyslogProtocol protocol) {
-    if (_isInitialized) return;
+    if (xPortInIsrContext()) return;
+
+    if (_txMutex) xSemaphoreTake(_txMutex, portMAX_DELAY);
+    if (_mutex) xSemaphoreTake(_mutex, portMAX_DELAY);
+
+    if (_udpReady) {
+        _udp.stop();
+        _udpReady = false;
+    }
 
     _serverIp = serverIp;
     _port = port;
     _protocol = protocol;
 
-    strncpy(_hostname, hostname, sizeof(_hostname) - 1);
-    _hostname[sizeof(_hostname) - 1] = '\0';
-    
-    strncpy(_appName, appName, sizeof(_appName) - 1);
-    _appName[sizeof(_appName) - 1] = '\0';
+    copySanitizedField(_hostname, hostname, sizeof(_hostname));
+    copySanitizedField(_appName, appName, sizeof(_appName));
 
-    // Default ProcID to NILVALUE
-    strcpy(_procId, "-");
+    if (!_isInitialized) {
+        strcpy(_procId, "-");
+        strcpy(_structuredData, "-");
+    }
 
-    // Default Structured Data to NILVALUE
-    strcpy(_structuredData, "-");
-
-    _udp.begin(0);
+    // Bind immediately only if Wi-Fi/netif is already up; otherwise transmitUDP() binds lazily
+    if (WiFi.status() == WL_CONNECTED) {
+        _udpReady = (_udp.begin(0) != 0);
+    }
     _isInitialized = true;
+
+    if (_mutex) xSemaphoreGive(_mutex);
+    if (_txMutex) xSemaphoreGive(_txMutex);
 }
 
-/**
- * Enable or disable Serial echo
- */
+void ESP32Syslog::setAutoFlush(bool enabled) {
+    _autoFlush = enabled;
+}
+
 void ESP32Syslog::setSerial(Stream* serial) {
+    if (xPortInIsrContext()) return;
+    if (_mutex) xSemaphoreTake(_mutex, portMAX_DELAY);
     _serial_port = serial;
+    if (_mutex) xSemaphoreGive(_mutex);
 }
 
-/**
- * Set the Process ID (RFC 5424)
- */
 void ESP32Syslog::setProcId(const char* procId) {
-    strncpy(_procId, procId, sizeof(_procId) - 1);
-    _procId[sizeof(_procId) - 1] = '\0';
+    if (xPortInIsrContext()) return;
+    if (_mutex) xSemaphoreTake(_mutex, portMAX_DELAY);
+    copySanitizedField(_procId, procId, sizeof(_procId));
+    if (_mutex) xSemaphoreGive(_mutex);
 }
 
-/**
- * Set the Structured Data (RFC 5424)
- */
-void ESP32Syslog::setStructuredData(const char* data) {
-    if (data == nullptr || strlen(data) == 0) {
+bool ESP32Syslog::setStructuredData(const char* data) {
+    if (xPortInIsrContext()) return false;
+    if (_mutex) xSemaphoreTake(_mutex, portMAX_DELAY);
+
+    bool ok = true;
+    if (data == nullptr || data[0] == '\0' || (data[0] == '-' && data[1] == '\0')) {
         strcpy(_structuredData, "-");
     } else {
-        strncpy(_structuredData, data, sizeof(_structuredData) - 1);
-        _structuredData[sizeof(_structuredData) - 1] = '\0';
+        size_t len = strlen(data);
+        // Validate RFC 5424 SD-ELEMENT framing, length, and absence of control chars (CR/LF)
+        bool valid = (len >= 3 && len < sizeof(_structuredData) && data[0] == '[' && data[len - 1] == ']');
+        for (size_t i = 0; valid && i < len; ++i) {
+            unsigned char c = static_cast<unsigned char>(data[i]);
+            if (c < 32 || c == 127) {
+                valid = false;
+            }
+        }
+
+        if (valid) {
+            memcpy(_structuredData, data, len + 1);
+        } else {
+            strcpy(_structuredData, "-");
+            ok = false;
+        }
     }
+
+    if (_mutex) xSemaphoreGive(_mutex);
+    return ok;
 }
 
-/**
- * Central formatting engine
- */
-void ESP32Syslog::vlog(SyslogSeverity severity, const char* tag, const char* format, va_list args) {
-    if (!_isInitialized) return;
-    
-    char final_msg[SYSLOG_MSG_MAX_LEN];
-    char* user_msg_ptr;
-    size_t remaining_space;
+void ESP32Syslog::setSequenceEnabled(bool enabled) {
+    _seqNumEnabled = enabled;
+}
 
-    // 1. Prepare the prefix based on the protocol
-    int prefix_len;
-#if defined(SYSLOG_ENABLE_RFC3164) && defined(SYSLOG_ENABLE_RFC5424)
-    // RFC 3164 needs a ":" after the tag, RFC 5424 works better with brackets.
-    if (_protocol == SYSLOG_PROTO_RFC3164) {
-        prefix_len = snprintf(final_msg, sizeof(final_msg), "%s: ", tag);
-    } else {
-        prefix_len = snprintf(final_msg, sizeof(final_msg), "[%s] ", tag);
-    }
-#elif defined(SYSLOG_ENABLE_RFC3164)
-    prefix_len = snprintf(final_msg, sizeof(final_msg), "%s: ", tag);
-#elif defined(SYSLOG_ENABLE_RFC5424)
-    prefix_len = snprintf(final_msg, sizeof(final_msg), "[%s] ", tag);
+void ESP32Syslog::resetSequence() {
+    if (xPortInIsrContext()) return;
+    if (_mutex) xSemaphoreTake(_mutex, portMAX_DELAY);
+    _seqNum = 1;
+    if (_mutex) xSemaphoreGive(_mutex);
+}
+
+uint32_t ESP32Syslog::getSequenceNumber() const {
+    if (xPortInIsrContext()) return _seqNum;
+    if (_mutex) xSemaphoreTake(_mutex, portMAX_DELAY);
+    uint32_t seq = _seqNum;
+    if (_mutex) xSemaphoreGive(_mutex);
+    return seq;
+}
+
+void ESP32Syslog::formatAndEnqueue(SyslogSeverity severity, const char* tag, const char* format, va_list args) {
+    char safeTag[32];
+    copySanitizedField(safeTag, tag, sizeof(safeTag));
+
+    char user_msg[SYSLOG_MSG_MAX_LEN];
+    vsnprintf(user_msg, sizeof(user_msg), format, args);
+
+    Stream* serialSnap = nullptr;
+#if (SYSLOG_ENABLE_RFC5424 != 0)
+    char sdSnap[128];
+    bool includeSd = false;
 #endif
 
-    // Handle potential snprintf errors or truncation
-    if (prefix_len < 0) {
-        prefix_len = 0;
-    } else if (prefix_len >= sizeof(final_msg)) {
-        prefix_len = sizeof(final_msg) - 1;
+    // Single lock: enqueue atomically and snapshot Serial config without holding _mutex during I/O
+    if (_mutex) xSemaphoreTake(_mutex, portMAX_DELAY);
+
+    pushToBufferLocked(static_cast<uint8_t>(severity), safeTag, user_msg);
+    serialSnap = _serial_port;
+#if (SYSLOG_ENABLE_RFC5424 != 0)
+    if (serialSnap != nullptr && _protocol == SYSLOG_PROTO_RFC5424 && strcmp(_structuredData, "-") != 0) {
+        memcpy(sdSnap, _structuredData, sizeof(sdSnap));
+        includeSd = true;
     }
+#endif
 
-    // 2. Format the user's message right after the prefix
-    user_msg_ptr = final_msg + prefix_len;
-    remaining_space = sizeof(final_msg) - prefix_len;
-    vsnprintf(user_msg_ptr, remaining_space, format, args);
+    if (_mutex) xSemaphoreGive(_mutex);
 
-    // 3. SIMULTANEOUS SEND TO SERIAL
-    if (_serial_port) {
-#if defined(SYSLOG_ENABLE_RFC5424)
-        if (_protocol == SYSLOG_PROTO_RFC5424 && strcmp(_structuredData, "-") != 0) {
-            _serial_port->printf("[%s] %s %s\n", tag, _structuredData, user_msg_ptr);
+    // Simultaneous echo to Serial completely outside _mutex
+    if (serialSnap != nullptr) {
+#if (SYSLOG_ENABLE_RFC5424 != 0)
+        if (includeSd) {
+            serialSnap->printf("[%s] %s %s\n", safeTag, sdSnap, user_msg);
         } else
 #endif
         {
-            // Keep brackets for serial output as it's more readable for humans
-            _serial_port->printf("[%s] %s\n", tag, user_msg_ptr);
+            serialSnap->printf("[%s] %s\n", safeTag, user_msg);
         }
     }
-
-    // 4. SEND TO NETWORK QUEUE
-    send(severity, final_msg);
 }
 
-/**
- * Add message to buffer and try to process
- */
+void ESP32Syslog::vlog(SyslogSeverity severity, const char* tag, const char* format, va_list args) {
+    if (!_isInitialized || format == nullptr || xPortInIsrContext()) return;
+
+    formatAndEnqueue(severity, tag, format, args);
+
+    // Non-blocking auto-flush: transmit at most 1 packet so callers never stall on backlog
+    if (_autoFlush) {
+        processBuffer(1);
+    }
+}
+
 void ESP32Syslog::send(SyslogSeverity severity, const char* message) {
-    pushToBuffer((uint8_t)severity, message);
-    processBuffer();
-}
+    if (!_isInitialized || message == nullptr || xPortInIsrContext()) return;
 
-/**
- * UDP Transmission
- * Dispatches to protocol-specific helpers.
- */
-bool ESP32Syslog::transmitUDP(uint8_t severity, const char* msg) {
-    int pri = (SYSLOG_FACILITY << 3) | (uint8_t)severity;
+    if (_mutex) xSemaphoreTake(_mutex, portMAX_DELAY);
+    pushToBufferLocked(static_cast<uint8_t>(severity), "-", message);
+    if (_mutex) xSemaphoreGive(_mutex);
 
-    if (!_udp.beginPacket(_serverIp, _port)) return false;
-
-    bool result = false;
-    switch (_protocol) {
-#if defined(SYSLOG_ENABLE_RFC5424)
-        case SYSLOG_PROTO_RFC5424_VALUE:
-            result = transmitRFC5424(severity, msg, pri);
-            break;
-#endif
-#if defined(SYSLOG_ENABLE_RFC3164)
-        case SYSLOG_PROTO_RFC3164_VALUE:
-            result = transmitRFC3164(severity, msg, pri);
-            break;
-#endif
-        default:
-            result = transmitUnknown(severity, msg, pri);
-            break;
+    if (_autoFlush) {
+        processBuffer(1);
     }
-
-    return result && _udp.endPacket();
 }
 
-#if defined(SYSLOG_ENABLE_RFC5424)
-bool ESP32Syslog::transmitRFC5424(uint8_t severity, const char* msg, int pri) {
-    time_t now;
-    time(&now);
-    char time_buf[30];
-    strftime(time_buf, sizeof(time_buf), "%Y-%m-%dT%H:%M:%SZ", gmtime(&now));
-
-    char msgId[32] = "-";
-    const char* msgBody = msg;
-    if (msg[0] == '[') {
-        const char* endBracket = strchr(msg, ']');
-        if (endBracket != nullptr && (endBracket - msg) < (int)sizeof(msgId)) {
-            size_t len = endBracket - msg - 1;
-            if (len > 0) {
-                strncpy(msgId, msg + 1, len);
-                msgId[len] = '\0';
-            }
-            msgBody = (*(endBracket + 1) == ' ') ? endBracket + 2 : endBracket + 1;
+ESP32Syslog::TransmitResult ESP32Syslog::transmitUDP(const SyslogItem& item) {
+    if (!_udpReady) {
+        _udpReady = (_udp.begin(0) != 0);
+        if (!_udpReady) {
+            return TransmitResult::RETRY_NETWORK;
         }
     }
 
-    _udp.printf("<%d>1 %s %s %s %s %s %s %s",
-        pri, time_buf, _hostname, _appName, _procId, msgId, _structuredData, msgBody);
-    return true;
+    int pri = (SYSLOG_FACILITY << 3) | (item.severity & 0x07);
+    int packetLen = -1;
+
+#if (SYSLOG_ENABLE_RFC5424 != 0)
+    if (_protocol == SYSLOG_PROTO_RFC5424) {
+        packetLen = formatRFC5424(item, pri, _packetBuf, sizeof(_packetBuf));
+    }
+#endif
+
+#if (SYSLOG_ENABLE_RFC3164 != 0)
+    if (_protocol == SYSLOG_PROTO_RFC3164) {
+        packetLen = formatRFC3164(item, pri, _packetBuf, sizeof(_packetBuf));
+    }
+#endif
+
+    // Permanent formatting/protocol error: discard item instead of stalling the queue
+    if (packetLen <= 0 || static_cast<size_t>(packetLen) >= sizeof(_packetBuf)) {
+        return TransmitResult::DROP_INVALID;
+    }
+
+    if (!_udp.beginPacket(_serverIp, _port)) {
+        return TransmitResult::RETRY_NETWORK;
+    }
+
+    size_t written = _udp.write(reinterpret_cast<const uint8_t*>(_packetBuf), static_cast<size_t>(packetLen));
+    if (written != static_cast<size_t>(packetLen)) {
+        return TransmitResult::RETRY_NETWORK;
+    }
+
+    return _udp.endPacket() ? TransmitResult::OK : TransmitResult::RETRY_NETWORK;
+}
+
+#if (SYSLOG_ENABLE_RFC5424 != 0)
+int ESP32Syslog::formatRFC5424(const SyslogItem& item, int pri, char* outBuf, size_t outSize) {
+    struct tm timeinfo;
+    char time_buf[30] = "-";
+    // Use RFC 5424 NILVALUE ("-") if clock was not synced via NTP when the event was logged
+    if (gmtime_r(&item.timestamp, &timeinfo) != nullptr && timeinfo.tm_year >= 120) {
+        strftime(time_buf, sizeof(time_buf), "%Y-%m-%dT%H:%M:%SZ", &timeinfo);
+    }
+
+    int len;
+    if (_mutex) xSemaphoreTake(_mutex, portMAX_DELAY);
+
+#if (SYSLOG_SNAPSHOT_SD != 0)
+    const char* sd = item.structuredData;
+#else
+    const char* sd = _structuredData;
+#endif
+
+    if (_seqNumEnabled) {
+        if (strcmp(sd, "-") != 0) {
+            len = snprintf(outBuf, outSize,
+                           "<%d>1 %s %s %s %s %s [meta sequenceId=\"%lu\"]%s %s",
+                           pri, time_buf, _hostname, _appName,
+                           _procId, item.tag,
+                           static_cast<unsigned long>(item.seqNum), sd,
+                           item.message);
+        } else {
+            len = snprintf(outBuf, outSize,
+                           "<%d>1 %s %s %s %s %s [meta sequenceId=\"%lu\"] %s",
+                           pri, time_buf, _hostname, _appName,
+                           _procId, item.tag,
+                           static_cast<unsigned long>(item.seqNum),
+                           item.message);
+        }
+    } else {
+        len = snprintf(outBuf, outSize,
+                       "<%d>1 %s %s %s %s %s %s %s",
+                       pri, time_buf, _hostname, _appName,
+                       _procId, item.tag, sd, item.message);
+    }
+
+    if (_mutex) xSemaphoreGive(_mutex);
+
+    if (len < 0 || static_cast<size_t>(len) >= outSize) {
+        return -1;
+    }
+    return len;
 }
 #endif
 
-#if defined(SYSLOG_ENABLE_RFC3164)
-bool ESP32Syslog::transmitRFC3164(uint8_t severity, const char* msg, int pri) {
-    time_t now;
-    time(&now);
-    char time_buf[17];
-    strftime(time_buf, sizeof(time_buf), "%b %d %H:%M:%S", localtime(&now));
+#if (SYSLOG_ENABLE_RFC3164 != 0)
+int ESP32Syslog::formatRFC3164(const SyslogItem& item, int pri, char* outBuf, size_t outSize) {
+    struct tm timeinfo;
+    char time_buf[17] = "Jan  1 00:00:00";
+    if (localtime_r(&item.timestamp, &timeinfo) != nullptr) {
+        strftime(time_buf, sizeof(time_buf), "%b %e %H:%M:%S", &timeinfo);
+    }
 
-    _udp.printf("<%d>%s %s %s", pri, time_buf, _hostname, msg);
-    return true;
+    int len;
+    if (_mutex) xSemaphoreTake(_mutex, portMAX_DELAY);
+
+    const bool hasApp  = (strcmp(_appName, "-") != 0);
+    const bool hasProc = (strcmp(_procId, "-") != 0);
+    const bool hasTag  = (strcmp(item.tag, "-") != 0);
+
+    if (hasApp && hasProc) {
+        if (hasTag) {
+            len = snprintf(outBuf, outSize, "<%d>%s %s %s[%s]: %s: %s",
+                           pri, time_buf, _hostname, _appName, _procId, item.tag, item.message);
+        } else {
+            len = snprintf(outBuf, outSize, "<%d>%s %s %s[%s]: %s",
+                           pri, time_buf, _hostname, _appName, _procId, item.message);
+        }
+    } else if (hasApp) {
+        if (hasTag) {
+            len = snprintf(outBuf, outSize, "<%d>%s %s %s: %s: %s",
+                           pri, time_buf, _hostname, _appName, item.tag, item.message);
+        } else {
+            len = snprintf(outBuf, outSize, "<%d>%s %s %s: %s",
+                           pri, time_buf, _hostname, _appName, item.message);
+        }
+    } else if (hasTag) {
+        len = snprintf(outBuf, outSize, "<%d>%s %s %s: %s",
+                       pri, time_buf, _hostname, item.tag, item.message);
+    } else {
+        len = snprintf(outBuf, outSize, "<%d>%s %s %s",
+                       pri, time_buf, _hostname, item.message);
+    }
+
+    if (_mutex) xSemaphoreGive(_mutex);
+
+    if (len < 0 || static_cast<size_t>(len) >= outSize) {
+        return -1;
+    }
+    return len;
 }
 #endif
 
-bool ESP32Syslog::transmitUnknown(uint8_t severity, const char* msg, int pri) {
-    _udp.printf("<%d> Unknown protocol: %s", pri, msg);
-    return true;
-}
+// Caller must hold _mutex
+void ESP32Syslog::pushToBufferLocked(uint8_t sev, const char* tag, const char* msg) {
+    if (msg == nullptr) return;
 
-/**
- * Circular Buffer Management
- */
-void ESP32Syslog::pushToBuffer(uint8_t sev, const char* msg) {
-    _buffer[_head].severity = sev;
-    strncpy(_buffer[_head].message, msg, SYSLOG_MSG_MAX_LEN - 1);
-    _buffer[_head].message[SYSLOG_MSG_MAX_LEN - 1] = '\0';
+    SyslogItem& slot = _buffer[_head];
+    slot.timestamp = time(nullptr);
+    slot.seqNum = _seqNum;
+    slot.severity = sev;
+
+    // Wrap at 2^31 - 1 (2147483647) per RFC 5424 section 7.3.1
+    _seqNum = (_seqNum >= 2147483647UL) ? 1UL : (_seqNum + 1UL);
+
+    copySanitizedField(slot.tag, tag, sizeof(slot.tag));
+#if (SYSLOG_ENABLE_RFC5424 != 0) && (SYSLOG_SNAPSHOT_SD != 0)
+    memcpy(slot.structuredData, _structuredData, sizeof(slot.structuredData));
+#endif
+
+    // Copy payload and flatten CR/LF to keep UDP datagrams single-line
+    size_t i = 0;
+    for (; i < SYSLOG_MSG_MAX_LEN - 1 && msg[i] != '\0'; ++i) {
+        char c = msg[i];
+        slot.message[i] = (c == '\r' || c == '\n') ? ' ' : c;
+    }
+    slot.message[i] = '\0';
 
     _head = (_head + 1) % SYSLOG_BUFFER_SIZE;
 
     if (_count < SYSLOG_BUFFER_SIZE) {
         _count++;
     } else {
-        _tail = (_tail + 1) % SYSLOG_BUFFER_SIZE; // Overwrite the oldest
+        _tail = (_tail + 1) % SYSLOG_BUFFER_SIZE; // Overwrite oldest entry
     }
 }
 
-/**
- * Smart buffer flushing (WiFi Control)
- */
-void ESP32Syslog::processBuffer() {
-    if (!_isInitialized) return;
+void ESP32Syslog::processBuffer(uint8_t maxMessages) {
+    if (!_isInitialized || WiFi.status() != WL_CONNECTED || xPortInIsrContext()) return;
 
-    // Only enter if WiFi is available
-    if (WiFi.status() != WL_CONNECTED) return;
+    // Non-blocking TX lock: if another task is already flushing, let it finish
+    if (_txMutex && xSemaphoreTake(_txMutex, 0) != pdTRUE) {
+        return;
+    }
 
-    // Flush circular buffer
-    while (_count > 0 && WiFi.status() == WL_CONNECTED) {
-        if (transmitUDP(_buffer[_tail].severity, _buffer[_tail].message)) {
-            _tail = (_tail + 1) % SYSLOG_BUFFER_SIZE;
-            _count--;
+    uint8_t sentCount = 0;
+    while (WiFi.status() == WL_CONNECTED) {
+        if (maxMessages > 0 && sentCount >= maxMessages) {
+            break;
+        }
 
-            // Yield CPU time to background tasks (like the network stack).
-            yield();
-            // This short delay is crucial. It gives the lwIP network stack time to process
-            // and send the previous UDP packet, preventing buffer overflows and packet loss
-            // when sending logs in quick succession.
-            delay(2);
+#if (SYSLOG_TX_INTERVAL_MS > 0)
+        if (_hasTx) {
+            uint32_t elapsed = millis() - _lastTxMs;
+            if (elapsed < SYSLOG_TX_INTERVAL_MS) {
+                if (sentCount == 0) {
+                    // Non-blocking: too soon since last UDP packet; retry on next loop()
+                    break;
+                }
+                // Multi-message batch flush: pace only the remaining milliseconds
+                yield();
+                delay(SYSLOG_TX_INTERVAL_MS - elapsed);
+            }
+        }
+#endif
+
+        // Copy oldest item into _txItem (protected by _txMutex) so network I/O never blocks producers
+        bool hasItem = false;
+
+        if (_mutex) xSemaphoreTake(_mutex, portMAX_DELAY);
+        if (_count > 0) {
+            _txItem = _buffer[_tail];
+            hasItem = true;
+        }
+        if (_mutex) xSemaphoreGive(_mutex);
+
+        if (!hasItem) {
+            break;
+        }
+
+        TransmitResult res = transmitUDP(_txItem);
+        if (res == TransmitResult::OK || res == TransmitResult::DROP_INVALID) {
+            size_t remaining = 0;
+            if (_mutex) xSemaphoreTake(_mutex, portMAX_DELAY);
+            // Pop only if this slot was not overwritten while buffer was full
+            if (_count > 0 && _buffer[_tail].seqNum == _txItem.seqNum) {
+                _tail = (_tail + 1) % SYSLOG_BUFFER_SIZE;
+                _count--;
+            }
+            remaining = _count;
+            if (_mutex) xSemaphoreGive(_mutex);
+
+            if (res == TransmitResult::OK) {
+#if (SYSLOG_TX_INTERVAL_MS > 0)
+                _lastTxMs = millis();
+                _hasTx = true;
+#endif
+                sentCount++;
+            }
+
+            if (remaining == 0) {
+                break;
+            }
         } else {
-            // If transmitUDP returns false (e.g., network buffer full),
-            // stop and try again in the next loop iteration.
+            // Transient lwIP/UDP error: keep item and retry on next call
             break;
         }
     }
+
+    if (_txMutex) xSemaphoreGive(_txMutex);
 }
 
 // --- PUBLIC LOG METHODS ---
 
-/**/
 void ESP32Syslog::log(SyslogSeverity severity, const char* tag, const char* format, ...) {
     va_list args;
     va_start(args, format);
@@ -250,7 +447,6 @@ void ESP32Syslog::log(SyslogSeverity severity, const char* tag, const char* form
     va_end(args);
 }
 
-/* Sends a SYSLOG_EMERGENCY level message with format */
 void ESP32Syslog::logX(const char* tag, const char* format, ...) {
     va_list args;
     va_start(args, format);
@@ -258,7 +454,6 @@ void ESP32Syslog::logX(const char* tag, const char* format, ...) {
     va_end(args);
 }
 
-/* Sends a SYSLOG_ALERT level message with format */
 void ESP32Syslog::logA(const char* tag, const char* format, ...) {
     va_list args;
     va_start(args, format);
@@ -266,7 +461,6 @@ void ESP32Syslog::logA(const char* tag, const char* format, ...) {
     va_end(args);
 }
 
-/* Sends a SYSLOG_CRIT level message with format */
 void ESP32Syslog::logC(const char* tag, const char* format, ...) {
     va_list args;
     va_start(args, format);
@@ -274,7 +468,6 @@ void ESP32Syslog::logC(const char* tag, const char* format, ...) {
     va_end(args);
 }
 
-/* Sends a SYSLOG_ERROR level message with format */
 void ESP32Syslog::logE(const char* tag, const char* format, ...) {
     va_list args;
     va_start(args, format);
@@ -282,7 +475,6 @@ void ESP32Syslog::logE(const char* tag, const char* format, ...) {
     va_end(args);
 }
 
-/* Sends a SYSLOG_WARNING level message with format */
 void ESP32Syslog::logW(const char* tag, const char* format, ...) {
     va_list args;
     va_start(args, format);
@@ -290,7 +482,6 @@ void ESP32Syslog::logW(const char* tag, const char* format, ...) {
     va_end(args);
 }
 
-/* Sends a SYSLOG_NOTICE level message with format */
 void ESP32Syslog::logN(const char* tag, const char* format, ...) {
     va_list args;
     va_start(args, format);
@@ -298,7 +489,6 @@ void ESP32Syslog::logN(const char* tag, const char* format, ...) {
     va_end(args);
 }
 
-/* Sends a SYSLOG_INFO level message with format */
 void ESP32Syslog::logI(const char* tag, const char* format, ...) {
     va_list args;
     va_start(args, format);
@@ -306,7 +496,6 @@ void ESP32Syslog::logI(const char* tag, const char* format, ...) {
     va_end(args);
 }
 
-/* Sends a SYSLOG_DEBUG level message with format */
 void ESP32Syslog::logD(const char* tag, const char* format, ...) {
     va_list args;
     va_start(args, format);

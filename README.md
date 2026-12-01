@@ -1,24 +1,27 @@
 # ESP32Syslog
 
-**A robust, industrial-grade Syslog library for ESP32 (S3, C3, and classic) with full RFC 5424 support and offline buffering.**
+**A thread-safe, zero-heap Syslog library for ESP32 (S3, C3, and classic) with full RFC 3164 & RFC 5424 support and offline circular buffering.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Version](https://img.shields.io/badge/version-1.2.1-blue.svg)](https://github.com/jnovonj/ESP32Syslog)
+[![Version](https://img.shields.io/badge/version-1.5.0-blue.svg)](https://github.com/jnovonj/ESP32Syslog)
 [![Framework: Arduino](https://img.shields.io/badge/Framework-Arduino-blue.svg)](https://www.arduino.cc/)
 
-`ESP32Syslog` is a lightweight yet powerful logging library that allows your IoT devices to communicate with standard Syslog servers. Unlike simpler libraries, it implements the modern **RFC 5424** standard.
+`ESP32Syslog` is a lightweight yet robust logging library that enables ESP32 IoT devices to send standards-compliant logs to any Syslog server over UDP, without losing events during Wi-Fi outages.
 
-## 🚀 Key Changes in v1.2.2
-- **System Stability:** Refactored internal protocol dispatcher into helper methods to resolve memory access issues (`LoadProhibited`).
-- **Refactoring:** Improved architectural cleanliness by separating protocol logic.
-- **Documentation:** Added comprehensive API documentation in `docs/API.md` and updated usage examples.
+## 🚀 Key Changes in v1.5.0
+- **FreeRTOS Thread-Safety:** Static dual-mutex design with ISR guards and lock-free Serial mirroring.
+- **Accurate Offline Buffering:** Event timestamps (`time_t`) and optional RFC 5424 Structured Data snapshots are captured at log creation time.
+- **Zero-Heap & Low-Stack:** Eliminated dynamic allocations in UDP packet assembly and reduced peak task stack usage by ~1 KB.
+- **RFC 5424 Sequence Tracking:** Built-in `[meta sequenceId="..."]` support (RFC 5424 §7.3.1).
+- **Non-Blocking Pacing & Batching:** `millis()`-based rate pacing, `setAutoFlush()`, and `processBuffer(maxMessages)`.
+- **Flexible Initialization:** Supports calling `begin()` before Wi-Fi connects (lazy UDP bind) and reconfiguring at runtime.
 
-## 🚀 Key Features
-* **Dual Protocol Support**: Choose between the classic **RFC 3164** (BSD) and the modern **RFC 5424**.
-* **Smart Offline Buffer**: Includes a circular buffer to store messages if WiFi is lost, with automatic flushing on reconnect.
-* **Structured Data (RFC 5424)**: Native support for metadata blocks for automated indexing.
-* **Non-Blocking Design**: Optimized for the ESP32 network stack (`lwIP`).
-* **Injectable Serial Stream**: Redirect logs to any `Stream` object.
+## ✨ Key Features
+* **Dual Protocol Support:** Choose between **RFC 3164** (BSD) and **RFC 5424** (IETF), or compile only one to save Flash/RAM.
+* **Smart Offline Circular Buffer:** Preserves event timestamps while disconnected and flushes automatically on reconnect.
+* **Structured Data & Sequence IDs (RFC 5424):** Native metadata blocks with framing validation.
+* **Configurable Footprint:** Override buffer size, max message length, facility, SD snapshotting, and TX pacing via `build_flags`.
+* **Injectable Serial Stream:** Mirror logs to any `Stream` object (`Serial`, `Serial1`, SD file, etc.).
 
 ## 📦 Installation
 
@@ -29,8 +32,9 @@ lib_deps =
     jnovonj/ESP32Syslog
 ```
 
-## 💡 Unified Usage Examples
-All examples are now structured homogeneously for both protocols. Follow the basic pattern:
-1. `begin()` initialization.
-2. `setSerial(&Serial)` for local debugging.
-3. Call `processBuffer()` in your `loop()`.
+## 💡 Quick Start
+1. Call `syslog.begin(...)` (can be called before or after Wi-Fi connects).
+2. Optionally call `syslog.setSerial(&Serial)` for local mirroring.
+3. Call `syslog.processBuffer()` (or `syslog.processBuffer(1)` for strictly non-blocking loops) inside `loop()`.
+
+See [docs/API.md](docs/API.md) and the [examples/](examples/) directory for full documentation.

@@ -2,6 +2,29 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.5.0] - 2026-12-01
+
+### Added
+- **FreeRTOS Thread-Safety:** Added static dual-mutex locking (`_mutex` for buffer/config and `_txMutex` for UDP socket/TX) plus `xPortInIsrContext()` guards to prevent crashes when logging from multiple FreeRTOS tasks.
+- **Accurate Offline Event Timestamps:** Captured `time_t` in `SyslogItem` at enqueue time so offline-buffered messages preserve the real event timestamp instead of the reconnection time.
+- **Per-Message Structured Data Snapshots:** Added configurable `SYSLOG_SNAPSHOT_SD` (enabled by default for RFC 5424) so offline logs retain their exact structured data block.
+- **RFC 5424 Sequence Tracking (§7.3.1):** Added `[meta sequenceId="..."]` support with wrap-around at `2147483647`, plus `setSequenceEnabled()`, `resetSequence()`, and `getSequenceNumber()`.
+- **Non-Blocking Auto-Flush & Pacing:** Added `setAutoFlush()`, `processBuffer(uint8_t maxMessages = 0)`, and configurable `SYSLOG_TX_INTERVAL_MS` using `millis()` instead of unconditional `delay(2)`.
+- **Build-Time Configuration Overrides:** Wrapped `SYSLOG_BUFFER_SIZE`, `SYSLOG_MSG_MAX_LEN`, `SYSLOG_FACILITY`, `SYSLOG_SNAPSHOT_SD`, and `SYSLOG_TX_INTERVAL_MS` in `#ifndef` guards with compile-time validation.
+- **Runtime Reconfiguration & Lazy UDP Bind:** `begin()` can now be called before Wi-Fi connects (socket binds lazily on first send) or called again at runtime without losing queued logs.
+- **Compile-Time Format Checking:** Added `__attribute__((format(printf, ...)))` to all formatted logging methods.
+
+### Changed
+- **Zero-Heap UDP Assembly:** Replaced `_udp.printf()` with direct formatting into a preallocated `_packetBuf` and `_udp.write()` to prevent heap fragmentation.
+- **Reduced Stack Footprint:** Moved TX staging item (`_txItem`) out of task stack, eliminated intermediate snapshot buffers in formatters, and isolated `formatAndEnqueue()` with `__attribute__((noinline))` (~1 KB peak stack reduction).
+- **Non-Blocking Serial Mirroring:** Released `_mutex` before calling `_serial_port->printf()` to avoid stalling other tasks on UART/USB-CDC backpressure.
+- **Validated `setStructuredData()`:** Now returns `bool`, validates bracket framing and length, and rejects control characters (`CR`/`LF`).
+- **RFC 3164 & RFC 5424 Compliance:** Switched to thread-safe `gmtime_r()`/`localtime_r()`, fixed RFC 3164 day padding (`%b %e`), included `appName`/`procId` in RFC 3164 headers, sent RFC 5424 NILVALUE (`"-"`) when NTP is not yet synced, sanitized header fields to `PRINTUSASCII`, and flattened `CR`/`LF` in payloads.
+
+### Fixed
+- **Queue Stall on Format Error:** Introduced `TransmitResult` to discard unformattable items (`DROP_INVALID`) instead of retrying them indefinitely and blocking the queue.
+- **Preprocessor Guard:** Normalized `SYSLOG_ENABLE_RFC3164`/`SYSLOG_ENABLE_RFC5424` to `0`/`1` so disabling both protocols triggers the intended `#error`.
+
 ## [1.2.2] - 2026-11-27
 
 ### Fixed

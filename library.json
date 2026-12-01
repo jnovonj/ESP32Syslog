@@ -1,7 +1,7 @@
 {
   "name": "ESP32Syslog",
-  "version": "1.2.2",
-  "description": "A robust, industrial-grade Syslog library for ESP32 (S3, C3, and classic) with full RFC 5424 support and offline buffering.",
+  "version": "1.5.0",
+  "description": "A thread-safe, zero-heap UDP Syslog library for ESP32 (S3, C3, and classic) with RFC 3164 & RFC 5424 support, offline circular buffering, and Serial mirroring.",
   "keywords": [
     "syslog",
     "logging",
@@ -9,7 +9,8 @@
     "rfc5424",
     "rfc3164",
     "udp",
-    "espressif"
+    "espressif",
+    "freertos"
   ],
   "repository": {
     "type": "git",
@@ -30,4 +31,3 @@
     "espressif32"
   ]
 }
-
