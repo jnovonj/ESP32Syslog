@@ -1,7 +1,7 @@
 /**
  * @file ESP32Syslog.h
  * @brief Lightweight RFC 3164 & RFC 5424 Syslog client for ESP32 with offline circular buffering.
- * @version 1.5.0
+ * @version 1.5.1
  */
 
 #ifndef ESP32_SYSLOG_H
@@ -15,7 +15,7 @@
 #include <freertos/semphr.h>
 
 /** @brief Library semantic version string. */
-#define ESP32SYSLOG_VERSION "1.5.0"
+#define ESP32SYSLOG_VERSION "1.5.1"
 
 // Protocol configuration:
 // To save flash/RAM, select the required protocol(s) in platformio.ini build_flags:
@@ -68,6 +68,11 @@
 #ifndef SYSLOG_TX_INTERVAL_MS
   /** @brief Minimum interval (ms) between consecutive UDP datagrams to avoid overflowing lwIP. Set 0 to disable pacing. */
   #define SYSLOG_TX_INTERVAL_MS 2
+#endif
+
+#ifndef SYSLOG_RETRY_BACKOFF_MS
+  /** @brief Backoff delay (ms) after a transient UDP/lwIP failure (e.g., ENOMEM) before retrying. Set 0 to disable. */
+  #define SYSLOG_RETRY_BACKOFF_MS 100
 #endif
 /** @} */
 
@@ -334,13 +339,18 @@ private:
     size_t _tail = 0;
     size_t _count = 0;
 
-    // Shared TX staging item, packet assembly buffer, and pacing state (protected by _txMutex)
+    // Shared TX staging item, packet assembly buffer, pacing & backoff state (protected by _txMutex)
     SyslogItem _txItem;
     char _packetBuf[SYSLOG_MSG_MAX_LEN + SYSLOG_MAX_HEADER_LEN];
 #if (SYSLOG_TX_INTERVAL_MS > 0)
     uint32_t _lastTxMs = 0;
     bool _hasTx = false;
 #endif
+#if (SYSLOG_RETRY_BACKOFF_MS > 0)
+    uint32_t _retryAfterMs = 0;
+    bool _inBackoff = false;
+#endif
+    uint8_t _consecutiveFailures = 0;
 
     static void copySanitizedField(char* dest, const char* src, size_t destSize);
     __attribute__((noinline)) void formatAndEnqueue(SyslogSeverity severity, const char* tag, const char* format, va_list args);

@@ -1,9 +1,9 @@
-# ESP32Syslog API Documentation (v1.5.0)
+# ESP32Syslog API Documentation (v1.5.1)
 
 ## Getting Started
 1. **Create** a global `ESP32Syslog syslog;` instance (required if you use the `SYSLOG_*` macros).
-2. **Initialize** with `syslog.begin(...)` (works both before and after Wi-Fi connects).
-3. **Call `syslog.processBuffer()`** in `loop()` to flush queued offline messages.
+2. **Initialize** with `syslog.begin(...)` (works before Wi-Fi connects, after Wi-Fi connects, or even in offline-only sketches).
+3. **Call `syslog.processBuffer(1)`** (or `syslog.processBuffer()`) inside `loop()` to flush queued offline messages.
 
 ### Basic Usage Example
 ```cpp
@@ -30,9 +30,18 @@ void loop() {
     SYSLOG_I("SYS", "Heartbeat: %lu ms", static_cast<unsigned long>(now));
   }
 
-  syslog.processBuffer(1); // Non-blocking flush (1 packet per TX interval)
+  syslog.processBuffer(1); // Strictly non-blocking flush (at most 1 packet per TX interval)
 }
 ```
+
+### Local / Offline-Only Usage (Without Wi-Fi)
+`ESP32Syslog` can also be used when Wi-Fi is disabled or unavailable (for example, to keep a uniform `SYSLOG_*` API writing to `Serial` or an SD/LittleFS `File` stream):
+```cpp
+syslog.begin(IPAddress(0, 0, 0, 0), 514, "ESP32", "MyApp");
+syslog.setSerial(&Serial);
+syslog.setAutoFlush(false); // Optional: skip Wi-Fi check on every log call
+```
+*(Tip: in offline-only builds you can add `-D SYSLOG_BUFFER_SIZE=1 -D SYSLOG_SNAPSHOT_SD=0` to `build_flags` to reduce RAM usage below 2 KB.)*
 
 ---
 
@@ -49,6 +58,7 @@ All configuration macros can be overridden via `build_flags`:
 | `-D SYSLOG_FACILITY=N` | `16` | Syslog facility code (`0–23`; `16` = `local0`). |
 | `-D SYSLOG_SNAPSHOT_SD=0/1` | `1` | Store a per-message snapshot of RFC 5424 Structured Data in the buffer (`0` saves ~8 KB RAM at default buffer size). |
 | `-D SYSLOG_TX_INTERVAL_MS=N` | `2` | Minimum interval (ms) between consecutive UDP packets (`0` disables pacing). |
+| `-D SYSLOG_RETRY_BACKOFF_MS=N` | `100` | Non-blocking backoff delay (ms) after a transient UDP/`lwIP` failure such as `ENOMEM` (`0` disables backoff). |
 
 > **RAM Note:** With default settings (`SYSLOG_BUFFER_SIZE=64`, `SYSLOG_MSG_MAX_LEN=480`, `SYSLOG_SNAPSHOT_SD=1`), one `ESP32Syslog` instance uses ~43 KB of static RAM (~35 KB with `SYSLOG_SNAPSHOT_SD=0`). Reduce `SYSLOG_BUFFER_SIZE` (e.g. `16` or `32`) on RAM-constrained builds.
 
@@ -57,20 +67,20 @@ All configuration macros can be overridden via `build_flags`:
 ## Configuration API
 
 #### `begin`
-Initializes or reconfigures the Syslog client without losing buffered messages. Can be called before Wi-Fi connects (UDP binds lazily on first transmission).
+Initializes or reconfigures the Syslog client without losing buffered messages. Can be called before Wi-Fi connects (the UDP socket binds lazily once Wi-Fi has a valid IP address) or called again at runtime to update server settings.
 ```cpp
 void begin(IPAddress serverIp, uint16_t port, const char* hostname, const char* appName,
            SyslogProtocol protocol = _SYSLOG_DEFAULT_PROTOCOL);
 ```
 
 #### `setAutoFlush`
-Controls whether `log*()` / `send()` attempt to transmit 1 packet immediately (`true`, default) or only enqueue in RAM (`false`, recommended inside AsyncTCP/Wi-Fi callbacks).
+Controls whether `log*()` / `send()` attempt to transmit 1 packet immediately (`true`, default) or only enqueue in RAM (`false`, recommended inside AsyncTCP/Wi-Fi callbacks or offline-only projects).
 ```cpp
 void setAutoFlush(bool enabled);
 ```
 
 #### `setSerial`
-Sets the output `Stream` for simultaneous local mirroring (pass `nullptr` to disable). Serial I/O runs outside the internal buffer mutex.
+Sets the output `Stream` for simultaneous local mirroring (pass `nullptr` to disable). Serial I/O runs outside the internal buffer mutex so slow UART/USB-CDC output never blocks other FreeRTOS tasks.
 ```cpp
 void setSerial(Stream* serial);
 ```
@@ -139,9 +149,10 @@ Target the global `ESP32Syslog syslog` instance:
 ## Maintenance
 
 #### `processBuffer`
-**Crucial:** Call inside `loop()`. Flushes queued offline messages when Wi-Fi is connected.
+**Crucial:** Call inside `loop()`. Flushes queued offline messages once Wi-Fi is connected and has a valid IP address (`WiFi.localIP() != 0`).
 ```cpp
 void processBuffer(uint8_t maxMessages = 0);
 ```
 - `maxMessages = 0` (default): flushes all pending messages, pacing consecutive packets by `SYSLOG_TX_INTERVAL_MS`.
 - `maxMessages = 1`: strictly non-blocking (never calls `delay()`); ideal for fast non-blocking `loop()` implementations.
+- **Transient Error Recovery:** On transient UDP/`lwIP` errors (such as `ENOMEM`), `processBuffer()` keeps the message queued, applies a non-blocking backoff of `SYSLOG_RETRY_BACKOFF_MS` ms, and automatically re-binds the UDP socket after 5 consecutive failures.

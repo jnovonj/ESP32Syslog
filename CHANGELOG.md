@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.5.1] - 2026-12-02
+
+### Added
+- **Non-Blocking UDP Retry Backoff (`SYSLOG_RETRY_BACKOFF_MS`):** Added a configurable backoff interval (default `100` ms, set `0` to disable) after transient UDP/`lwIP` errors such as `endPacket(): could not send data: 12` (`ENOMEM`). Instead of hammering `lwIP` on every `loop()` iteration during initial ARP resolution or Wi-Fi congestion, `processBuffer()` pauses retries non-blockingly so the Wi-Fi task can drain its TX buffers cleanly.
+- **Automatic UDP Socket Recovery:** Tracks consecutive transient transmission failures and automatically stops and lazily re-binds the UDP socket after 5 consecutive failures, ensuring recovery if the socket becomes stale after Wi-Fi reconnects.
+
+### Fixed
+- **Premature UDP Bind / Send Before DHCP IP:** Added a `WiFi.localIP() != 0` check in both `begin()` and `processBuffer()` so the library does not attempt to bind or transmit UDP packets in the brief window where `WiFi.status() == WL_CONNECTED` but no IP address has been assigned yet.
+
 ## [1.5.0] - 2026-12-01
 
 ### Added

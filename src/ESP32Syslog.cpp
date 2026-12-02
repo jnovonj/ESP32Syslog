@@ -38,6 +38,10 @@ void ESP32Syslog::begin(IPAddress serverIp, uint16_t port, const char* hostname,
         _udp.stop();
         _udpReady = false;
     }
+#if (SYSLOG_RETRY_BACKOFF_MS > 0)
+    _inBackoff = false;
+#endif
+    _consecutiveFailures = 0;
 
     _serverIp = serverIp;
     _port = port;
@@ -51,8 +55,8 @@ void ESP32Syslog::begin(IPAddress serverIp, uint16_t port, const char* hostname,
         strcpy(_structuredData, "-");
     }
 
-    // Bind immediately only if Wi-Fi/netif is already up; otherwise transmitUDP() binds lazily
-    if (WiFi.status() == WL_CONNECTED) {
+    // Bind immediately only if Wi-Fi/netif is up with a valid IP; otherwise transmitUDP() binds lazily
+    if (WiFi.status() == WL_CONNECTED && static_cast<uint32_t>(WiFi.localIP()) != 0) {
         _udpReady = (_udp.begin(0) != 0);
     }
     _isInitialized = true;
@@ -364,12 +368,25 @@ void ESP32Syslog::pushToBufferLocked(uint8_t sev, const char* tag, const char* m
 }
 
 void ESP32Syslog::processBuffer(uint8_t maxMessages) {
-    if (!_isInitialized || WiFi.status() != WL_CONNECTED || xPortInIsrContext()) return;
+    if (!_isInitialized || WiFi.status() != WL_CONNECTED ||
+        static_cast<uint32_t>(WiFi.localIP()) == 0 || xPortInIsrContext()) {
+        return;
+    }
 
     // Non-blocking TX lock: if another task is already flushing, let it finish
     if (_txMutex && xSemaphoreTake(_txMutex, 0) != pdTRUE) {
         return;
     }
+
+#if (SYSLOG_RETRY_BACKOFF_MS > 0)
+    if (_inBackoff) {
+        if (static_cast<int32_t>(millis() - _retryAfterMs) < 0) {
+            if (_txMutex) xSemaphoreGive(_txMutex);
+            return;
+        }
+        _inBackoff = false;
+    }
+#endif
 
     uint8_t sentCount = 0;
     while (WiFi.status() == WL_CONNECTED) {
@@ -419,6 +436,7 @@ void ESP32Syslog::processBuffer(uint8_t maxMessages) {
             if (_mutex) xSemaphoreGive(_mutex);
 
             if (res == TransmitResult::OK) {
+                _consecutiveFailures = 0;
 #if (SYSLOG_TX_INTERVAL_MS > 0)
                 _lastTxMs = millis();
                 _hasTx = true;
@@ -430,7 +448,17 @@ void ESP32Syslog::processBuffer(uint8_t maxMessages) {
                 break;
             }
         } else {
-            // Transient lwIP/UDP error: keep item and retry on next call
+            // Transient lwIP/UDP error (e.g., ENOMEM): back off so lwIP/Wi-Fi can recover
+            _consecutiveFailures++;
+            if (_consecutiveFailures >= 5 && _udpReady) {
+                _udp.stop();
+                _udpReady = false;
+                _consecutiveFailures = 0;
+            }
+#if (SYSLOG_RETRY_BACKOFF_MS > 0)
+            _retryAfterMs = millis() + SYSLOG_RETRY_BACKOFF_MS;
+            _inBackoff = true;
+#endif
             break;
         }
     }

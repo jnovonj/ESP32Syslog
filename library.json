@@ -1,6 +1,6 @@
 {
   "name": "ESP32Syslog",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "A thread-safe, zero-heap UDP Syslog library for ESP32 (S3, C3, and classic) with RFC 3164 & RFC 5424 support, offline circular buffering, and Serial mirroring.",
   "keywords": [
     "syslog",
