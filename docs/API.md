@@ -35,13 +35,14 @@ void loop() {
 ```
 
 ### Local / Offline-Only Usage (Without Wi-Fi)
-`ESP32Syslog` can also be used when Wi-Fi is disabled or when no remote Syslog server is needed (for example, to keep a uniform `SYSLOG_*` API writing to `Serial` or an SD/LittleFS `File` stream). Passing `IPAddress(0, 0, 0, 0)` (or port `0`) automatically skips UDP socket binding and transmission even if Wi-Fi is connected:
+`ESP32Syslog` can also be used when Wi-Fi is disabled or when no remote Syslog server is needed (for example, to keep a uniform `SYSLOG_*` API writing to `Serial` or an SD/LittleFS `File` stream). Passing `IPAddress(0, 0, 0, 0)` (or port `0`) automatically disables UDP socket binding, offline circular buffering, and UDP transmission even if Wi-Fi is connected:
 ```cpp
 syslog.begin(IPAddress(0, 0, 0, 0), 514, "ESP32", "MyApp");
 syslog.setSerial(&Serial);
-syslog.setAutoFlush(false); // Optional: skip processBuffer() calls on every log
 ```
-*(Tip: in offline-only builds you can add `-D SYSLOG_BUFFER_SIZE=1 -D SYSLOG_SNAPSHOT_SD=0` to `build_flags` to reduce RAM usage below 2 KB.)*
+> **Note:** When `serverIp` is `0.0.0.0` or `port` is `0`, offline circular buffering is bypassed—messages are mirrored directly to the configured `Stream` without being enqueued in RAM (`getBufferedCount()` and `getDroppedCount()` remain `0`). Consequently, logs emitted while in `0.0.0.0` / port `0` mode are not stored for later UDP delivery if `begin()` is subsequently called with a valid remote server IP.
+
+*(Tip: in offline-only builds you can add `-D SYSLOG_BUFFER_SIZE=1 -D SYSLOG_SNAPSHOT_SD=0` to `build_flags` to reduce static RAM usage below 2 KB.)*
 
 ---
 
@@ -67,7 +68,7 @@ All configuration macros can be overridden via `build_flags`:
 ## Configuration API
 
 #### `begin`
-Initializes or reconfigures the Syslog client without losing buffered messages. Can be called before Wi-Fi connects (the UDP socket binds lazily once Wi-Fi has a valid IP address) or called again at runtime to update server settings. Passing `IPAddress(0, 0, 0, 0)` or `port = 0` disables UDP socket binding and transmission. Settings configured beforehand (`setProcId()`, `setStructuredData()`, `setLogLevel()`) are preserved.
+Initializes or reconfigures the Syslog client without losing previously buffered messages. Can be called before Wi-Fi connects (the UDP socket binds lazily once Wi-Fi has a valid IP address) or called again at runtime to update server settings. Passing `IPAddress(0, 0, 0, 0)` or `port = 0` disables UDP socket binding, offline RAM buffering, and UDP transmission (`Stream`-only mode; logs emitted while disabled are not queued for later UDP delivery). Settings configured beforehand (`setProcId()`, `setStructuredData()`, `setLogLevel()`) are preserved.
 ```cpp
 void begin(IPAddress serverIp, uint16_t port, const char* hostname, const char* appName,
            SyslogProtocol protocol = _SYSLOG_DEFAULT_PROTOCOL);

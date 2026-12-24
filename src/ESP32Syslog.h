@@ -151,10 +151,12 @@ public:
      *
      * Can be called before Wi-Fi connects (UDP socket binds lazily on first send) or
      * called again at runtime (e.g., after loading settings from NVS/LittleFS) to update
-     * destination IP, port, or protocol without losing buffered messages. Passing
-     * `IPAddress(0, 0, 0, 0)` or `port = 0` disables UDP socket binding and transmission
-     * (useful for local/Serial-only mode). Settings such as `setProcId()`,
-     * `setStructuredData()`, and `setLogLevel()` are preserved if called before `begin()`.
+     * destination IP, port, or protocol without losing previously buffered messages. Passing
+     * `IPAddress(0, 0, 0, 0)` or `port = 0` disables UDP socket binding, offline circular
+     * buffering, and UDP transmission (local/Stream-only mode: messages are only mirrored
+     * to the configured `Stream` and are not queued in RAM for later UDP delivery). Settings
+     * such as `setProcId()`, `setStructuredData()`, and `setLogLevel()` are preserved if
+     * called before `begin()`.
      *
      * @param serverIp Destination Syslog server IPv4 address (`0.0.0.0` disables UDP output).
      * @param port     Destination UDP port (typically 514; `0` disables UDP output).
@@ -411,6 +413,7 @@ private:
     char _structuredData[128] = {'-', '\0'};
     SyslogProtocol _protocol = _SYSLOG_DEFAULT_PROTOCOL;
     std::atomic<bool> _isInitialized{false};
+    std::atomic<bool> _udpEnabled{false};
     std::atomic<bool> _autoFlush{true};
     std::atomic<uint8_t> _maxLogLevel{SYSLOG_DEBUG};
     Stream* _serial_port = nullptr;
@@ -433,6 +436,7 @@ private:
     size_t _tail = 0;
     size_t _count = 0;
     uint32_t _droppedCount = 0;
+    uint32_t _overwriteGen = 0;
 
     // Shared TX staging item, packet assembly buffer, pacing & backoff state (protected by _txMutex)
     SyslogItem _txItem;

@@ -8,11 +8,9 @@ ESP32Syslog::ESP32Syslog() {
 }
 
 ESP32Syslog::~ESP32Syslog() {
-    _isInitialized = false;
-    if (_udpReady) {
-        _udp.stop();
-        _udpReady = false;
-    }
+    end(true);
+    setSerial(nullptr);
+
     if (_serialMutex) {
         vSemaphoreDelete(_serialMutex);
         _serialMutex = nullptr;
@@ -66,15 +64,25 @@ void ESP32Syslog::begin(IPAddress serverIp, uint16_t port, const char* hostname,
 
     _serverIp = serverIp;
     _port = port;
-    _protocol = protocol;
+
+    bool validProto = false;
+#if (SYSLOG_ENABLE_RFC3164 != 0)
+    if (protocol == SYSLOG_PROTO_RFC3164) validProto = true;
+#endif
+#if (SYSLOG_ENABLE_RFC5424 != 0)
+    if (protocol == SYSLOG_PROTO_RFC5424) validProto = true;
+#endif
+    _protocol = validProto ? protocol : _SYSLOG_DEFAULT_PROTOCOL;
 
     copySanitizedField(_hostname, hostname, sizeof(_hostname));
     copySanitizedField(_appName, appName, sizeof(_appName));
 
+    const bool udpActive = (static_cast<uint32_t>(_serverIp) != 0 && _port != 0);
+    _udpEnabled.store(udpActive);
+
     // Bind immediately only if a valid destination is set and Wi-Fi/netif is up with an IP;
     // otherwise transmitUDP() binds lazily once ready.
-    if (static_cast<uint32_t>(_serverIp) != 0 && _port != 0 &&
-        WiFi.status() == WL_CONNECTED && static_cast<uint32_t>(WiFi.localIP()) != 0) {
+    if (udpActive && WiFi.status() == WL_CONNECTED && static_cast<uint32_t>(WiFi.localIP()) != 0) {
         _udpReady = (_udp.begin(0) != 0);
     }
     _isInitialized = true;
@@ -91,6 +99,7 @@ void ESP32Syslog::end(bool clearBuffer) {
     if (_mutex) xSemaphoreTake(_mutex, portMAX_DELAY);
 
     _isInitialized = false;
+    _udpEnabled.store(false);
 
     if (_udpReady) {
         _udp.stop();
@@ -188,7 +197,7 @@ bool isValidStructuredData(const char* data, size_t len, size_t maxBufSize) {
                 if (c == '\\') {
                     if (i + 1 >= len) return false;
                     unsigned char next = static_cast<unsigned char>(data[i + 1]);
-                    if (next < 32 || next == 127) return false;
+                    if (next != '"' && next != '\\' && next != ']') return false;
                     i += 2;
                 } else {
                     ++i;
@@ -273,10 +282,12 @@ void ESP32Syslog::enqueueAndMirror(SyslogSeverity severity, const char* safeTag,
     bool includeSd = false;
 #endif
 
-    // Single lock: enqueue atomically and check if Serial mirroring is enabled
+    // Single lock: enqueue atomically (when UDP output is enabled) and check if Serial mirroring is enabled
     if (_mutex) xSemaphoreTake(_mutex, portMAX_DELAY);
 
-    pushToBufferLocked(static_cast<uint8_t>(severity), safeTag, message);
+    if (_udpEnabled.load()) {
+        pushToBufferLocked(static_cast<uint8_t>(severity), safeTag, message);
+    }
     bool shouldMirror = (_serial_port != nullptr);
 #if (SYSLOG_ENABLE_RFC5424 != 0)
     if (shouldMirror && _protocol == SYSLOG_PROTO_RFC5424 && strcmp(_structuredData, "-") != 0) {
@@ -330,7 +341,7 @@ void ESP32Syslog::vlog(SyslogSeverity severity, const char* tag, const char* for
     formatAndEnqueue(severity, tag, format, args);
 
     // Non-blocking auto-flush: transmit at most 1 packet so callers never stall on backlog
-    if (_autoFlush) {
+    if (_autoFlush && _udpEnabled.load()) {
         processBuffer(1);
     }
 }
@@ -343,7 +354,7 @@ void ESP32Syslog::send(SyslogSeverity severity, const char* message) {
 
     enqueueAndMirror(severity, "-", message);
 
-    if (_autoFlush) {
+    if (_autoFlush && _udpEnabled.load()) {
         processBuffer(1);
     }
 }
@@ -526,12 +537,13 @@ void ESP32Syslog::pushToBufferLocked(uint8_t sev, const char* tag, const char* m
     } else {
         _tail = (_tail + 1) % SYSLOG_BUFFER_SIZE; // Overwrite oldest entry
         _droppedCount++;
+        _overwriteGen++;
     }
 }
 
 void ESP32Syslog::processBuffer(size_t maxMessages) {
-    if (!_isInitialized || WiFi.status() != WL_CONNECTED ||
-        static_cast<uint32_t>(WiFi.localIP()) == 0 || xPortInIsrContext()) {
+    if (xPortInIsrContext() || !_isInitialized || !_udpEnabled.load() ||
+        WiFi.status() != WL_CONNECTED || static_cast<uint32_t>(WiFi.localIP()) == 0) {
         return;
     }
 
@@ -540,9 +552,8 @@ void ESP32Syslog::processBuffer(size_t maxMessages) {
         return;
     }
 
-    // Re-check _isInitialized after acquiring _txMutex (in case end() ran concurrently)
-    // and skip UDP transmission when no remote destination is configured (e.g., offline-only 0.0.0.0)
-    if (!_isInitialized || static_cast<uint32_t>(_serverIp) == 0 || _port == 0) {
+    // Re-check _isInitialized and _udpEnabled after acquiring _txMutex (in case begin()/end() ran concurrently)
+    if (!_isInitialized || !_udpEnabled.load()) {
         if (_txMutex) xSemaphoreGive(_txMutex);
         return;
     }
@@ -557,9 +568,9 @@ void ESP32Syslog::processBuffer(size_t maxMessages) {
     }
 #endif
 
-    size_t sentCount = 0;
+    size_t processedCount = 0;
     while (WiFi.status() == WL_CONNECTED) {
-        if (maxMessages > 0 && sentCount >= maxMessages) {
+        if (maxMessages > 0 && processedCount >= maxMessages) {
             break;
         }
 
@@ -567,7 +578,7 @@ void ESP32Syslog::processBuffer(size_t maxMessages) {
         if (_hasTx) {
             uint32_t elapsed = millis() - _lastTxMs;
             if (elapsed < SYSLOG_TX_INTERVAL_MS) {
-                if (sentCount == 0) {
+                if (processedCount == 0) {
                     // Non-blocking: too soon since last UDP packet; retry on next loop()
                     break;
                 }
@@ -580,10 +591,15 @@ void ESP32Syslog::processBuffer(size_t maxMessages) {
 
         // Copy oldest item into _txItem (protected by _txMutex) so network I/O never blocks producers
         bool hasItem = false;
+        uint32_t snapGen = 0;
 
         if (_mutex) xSemaphoreTake(_mutex, portMAX_DELAY);
         if (_count > 0) {
+            if (maxMessages == 0) {
+                maxMessages = _count;
+            }
             _txItem = _buffer[_tail];
+            snapGen = _overwriteGen;
             hasItem = true;
         }
         if (_mutex) xSemaphoreGive(_mutex);
@@ -597,7 +613,7 @@ void ESP32Syslog::processBuffer(size_t maxMessages) {
             size_t remaining = 0;
             if (_mutex) xSemaphoreTake(_mutex, portMAX_DELAY);
             // Pop only if this slot was not overwritten while buffer was full
-            if (_count > 0 && _buffer[_tail].seqNum == _txItem.seqNum) {
+            if (_count > 0 && _overwriteGen == snapGen) {
                 _tail = (_tail + 1) % SYSLOG_BUFFER_SIZE;
                 _count--;
                 if (res == TransmitResult::DROP_INVALID) {
@@ -613,8 +629,8 @@ void ESP32Syslog::processBuffer(size_t maxMessages) {
                 _lastTxMs = millis();
                 _hasTx = true;
 #endif
-                sentCount++;
             }
+            processedCount++;
 
             if (remaining == 0) {
                 break;
