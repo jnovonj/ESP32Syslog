@@ -1,7 +1,7 @@
 /**
  * @file ESP32Syslog.h
  * @brief Lightweight RFC 3164 & RFC 5424 Syslog client for ESP32 with offline circular buffering.
- * @version 1.5.1
+ * @version 1.6.0
  */
 
 #ifndef ESP32_SYSLOG_H
@@ -9,13 +9,14 @@
 
 #include <Arduino.h>
 #include <WiFiUdp.h>
+#include <atomic>
 #include <stdarg.h>
 #include <time.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 
 /** @brief Library semantic version string. */
-#define ESP32SYSLOG_VERSION "1.5.1"
+#define ESP32SYSLOG_VERSION "1.6.0"
 
 // Protocol configuration:
 // To save flash/RAM, select the required protocol(s) in platformio.ini build_flags:
@@ -76,6 +77,18 @@
 #endif
 /** @} */
 
+#if (SYSLOG_BUFFER_SIZE < 1)
+  #error "Syslog error: SYSLOG_BUFFER_SIZE must be at least 1."
+#endif
+
+#if (SYSLOG_MSG_MAX_LEN < 16)
+  #error "Syslog error: SYSLOG_MSG_MAX_LEN must be at least 16."
+#endif
+
+#if (SYSLOG_MSG_MAX_LEN > 1100)
+  #warning "Syslog warning: SYSLOG_MSG_MAX_LEN > 1100 may exceed ESP32 WiFiUDP 1460-byte TX buffer with headers and split datagrams."
+#endif
+
 #if (SYSLOG_FACILITY < 0) || (SYSLOG_FACILITY > 23)
   #error "Syslog error: SYSLOG_FACILITY must be between 0 and 23."
 #endif
@@ -126,14 +139,25 @@ public:
     ESP32Syslog();
 
     /**
+     * @brief Releases the UDP socket and internal FreeRTOS mutex handles.
+     */
+    ~ESP32Syslog();
+
+    ESP32Syslog(const ESP32Syslog&) = delete;
+    ESP32Syslog& operator=(const ESP32Syslog&) = delete;
+
+    /**
      * @brief Initializes or reconfigures the Syslog client and binds a local UDP socket.
      *
      * Can be called before Wi-Fi connects (UDP socket binds lazily on first send) or
      * called again at runtime (e.g., after loading settings from NVS/LittleFS) to update
-     * destination IP, port, or protocol without losing buffered messages.
+     * destination IP, port, or protocol without losing buffered messages. Passing
+     * `IPAddress(0, 0, 0, 0)` or `port = 0` disables UDP socket binding and transmission
+     * (useful for local/Serial-only mode). Settings such as `setProcId()`,
+     * `setStructuredData()`, and `setLogLevel()` are preserved if called before `begin()`.
      *
-     * @param serverIp Destination Syslog server IPv4 address.
-     * @param port     Destination UDP port (typically 514).
+     * @param serverIp Destination Syslog server IPv4 address (`0.0.0.0` disables UDP output).
+     * @param port     Destination UDP port (typically 514; `0` disables UDP output).
      * @param hostname Device hostname sent in the Syslog header (max 31 chars; defaults to "-").
      * @param appName  Application or firmware name (max 31 chars; defaults to "-").
      * @param protocol Wire format: `SYSLOG_PROTO_RFC3164` or `SYSLOG_PROTO_RFC5424`.
@@ -142,7 +166,22 @@ public:
                SyslogProtocol protocol = _SYSLOG_DEFAULT_PROTOCOL);
 
     /**
-     * @brief Enqueues a raw pre-formatted message (MSGID = "-") and triggers flush if auto-flush is enabled.
+     * @brief Cleanly stops the Syslog client and releases the underlying UDP socket.
+     *
+     * Disables subsequent `log*()`, `send()`, and `processBuffer()` calls until `begin()`
+     * is called again. By default, queued offline messages are preserved in RAM so they
+     * can be flushed after re-initializing (e.g., after Wi-Fi reconnect or sleep).
+     *
+     * @param clearBuffer If `true`, discards all pending messages in the circular buffer.
+     *                    If `false` (default), keeps buffered messages intact.
+     */
+    void end(bool clearBuffer = false);
+
+    /**
+     * @brief Enqueues a raw pre-formatted message (MSGID = "-"), mirrors it to the configured
+     *        Stream (if any), and triggers flush if auto-flush is enabled.
+     *
+     * Respects the runtime severity filter configured via `setLogLevel()`.
      *
      * @param severity Syslog severity level (`SYSLOG_EMERG` to `SYSLOG_DEBUG`).
      * @param message  Null-terminated message string.
@@ -238,7 +277,7 @@ public:
      *
      * @param maxMessages Maximum number of messages to transmit in this call (`0` = flush all).
      */
-    void processBuffer(uint8_t maxMessages = 0);
+    void processBuffer(size_t maxMessages = 0);
 
     /**
      * @brief Controls whether `log*()` / `send()` flush immediately over UDP or only enqueue in RAM.
@@ -251,7 +290,33 @@ public:
     void setAutoFlush(bool enabled);
 
     /**
-     * @brief Enables or disables simultaneous log mirroring to a Stream (e.g., `&Serial`).
+     * @brief Sets the runtime maximum Syslog severity level to accept (filter threshold).
+     *
+     * Syslog severities are ordered from `0` (`SYSLOG_EMERG`, most severe) to `7`
+     * (`SYSLOG_DEBUG`, least severe). Any message with a numeric severity greater than
+     * `maxSeverity` is discarded immediately—before `vsnprintf()`, buffering, Serial
+     * mirroring, or UDP transmission—saving CPU cycles, RAM, and network traffic.
+     *
+     * Example: `setLogLevel(SYSLOG_INFO)` accepts EMERG..INFO and drops DEBUG messages.
+     *
+     * @param maxSeverity Maximum severity level to emit (default: `SYSLOG_DEBUG`).
+     */
+    void setLogLevel(SyslogSeverity maxSeverity);
+
+    /**
+     * @brief Returns the currently active runtime severity filter threshold.
+     * @return Current maximum severity level accepted by `log*()` and `send()`.
+     */
+    SyslogSeverity getLogLevel() const;
+
+    /**
+     * @brief Enables or disables simultaneous zero-heap log mirroring to a Stream (e.g., `&Serial` or `File`).
+     *
+     * Protected by a dedicated Stream mutex outside the circular buffer lock so slow UART/SD
+     * I/O never stalls other producers while preventing interleaved output. Calling
+     * `setSerial(nullptr)` waits for any in-flight write to complete, making it safe to close
+     * a `File` stream immediately afterward.
+     *
      * @param serial Pointer to an initialized `Stream` object, or `nullptr` to disable.
      */
     void setSerial(Stream* serial);
@@ -263,9 +328,14 @@ public:
     void setProcId(const char* procId);
 
     /**
-     * @brief Sets the RFC 5424 STRUCTURED-DATA field.
-     * @param data Structured data string (e.g., `"[hw@32473 chip=\"ESP32-S3\"]"`, max 127 chars).
-     *             Pass `nullptr`, `""`, or `"-"` to reset to NILVALUE (`"-"`).
+     * @brief Sets the RFC 5424 STRUCTURED-DATA field (validated against RFC 5424 section 6.3).
+     *
+     * Accepts one or more adjacent `SD-ELEMENT` blocks without spaces between elements
+     * (e.g., `"[hw@32473 chip=\"ESP32-S3\"][net@32473 rssi=\"-60\"]"`, max 127 chars).
+     * Validates `SD-ID` and `PARAM-NAME` (1–32 `PRINTUSASCII` chars excluding `=`, SP, `]`, `"`),
+     * quoted `PARAM-VALUE`, proper escaping of `\"`, `\\`, `\]`, and absence of control chars.
+     *
+     * @param data Structured data string, or `nullptr`, `""`, or `"-"` to reset to NILVALUE (`"-"`).
      * @return `true` if accepted or cleared, `false` if invalid (resets to `"-"`).
      */
     bool setStructuredData(const char* data);
@@ -286,6 +356,27 @@ public:
      * @return Current sequence counter value (1 to 2147483647).
      */
     uint32_t getSequenceNumber() const;
+
+    /**
+     * @brief Returns the number of log entries currently queued in the offline circular buffer.
+     * @return Pending message count (`0` to `SYSLOG_BUFFER_SIZE`).
+     */
+    size_t getBufferedCount() const;
+
+    /**
+     * @brief Returns the total number of messages dropped since boot (or last reset).
+     *
+     * Increments whenever the circular buffer overflows (oldest entry overwritten) or when
+     * an entry is discarded due to a permanent packet formatting error (`DROP_INVALID`).
+     *
+     * @return Cumulative count of dropped messages.
+     */
+    uint32_t getDroppedCount() const;
+
+    /**
+     * @brief Resets the dropped-message diagnostic counter back to 0.
+     */
+    void resetDroppedCount();
 
 private:
     static constexpr size_t SYSLOG_MAX_HEADER_LEN = 360;
@@ -319,25 +410,29 @@ private:
     char _procId[32] = {'-', '\0'};
     char _structuredData[128] = {'-', '\0'};
     SyslogProtocol _protocol = _SYSLOG_DEFAULT_PROTOCOL;
-    volatile bool _isInitialized = false;
-    volatile bool _autoFlush = true;
+    std::atomic<bool> _isInitialized{false};
+    std::atomic<bool> _autoFlush{true};
+    std::atomic<uint8_t> _maxLogLevel{SYSLOG_DEBUG};
     Stream* _serial_port = nullptr;
 
-    // FreeRTOS static mutexes (buffer/config lock + dedicated TX/socket lock)
+    // FreeRTOS static mutexes (buffer/config lock, dedicated TX/socket lock, and Stream mirror lock)
     StaticSemaphore_t _mutexBuf;
     SemaphoreHandle_t _mutex = nullptr;
     StaticSemaphore_t _txMutexBuf;
     SemaphoreHandle_t _txMutex = nullptr;
+    StaticSemaphore_t _serialMutexBuf;
+    SemaphoreHandle_t _serialMutex = nullptr;
 
     // Sequence number tracking (RFC 5424 section 7.3.1)
     uint32_t _seqNum = 1;
-    volatile bool _seqNumEnabled = true;
+    std::atomic<bool> _seqNumEnabled{true};
 
-    // Circular Buffer Management
+    // Circular Buffer Management (protected by _mutex)
     SyslogItem _buffer[SYSLOG_BUFFER_SIZE];
     size_t _head = 0;
     size_t _tail = 0;
     size_t _count = 0;
+    uint32_t _droppedCount = 0;
 
     // Shared TX staging item, packet assembly buffer, pacing & backoff state (protected by _txMutex)
     SyslogItem _txItem;
@@ -353,6 +448,7 @@ private:
     uint8_t _consecutiveFailures = 0;
 
     static void copySanitizedField(char* dest, const char* src, size_t destSize);
+    __attribute__((noinline)) void enqueueAndMirror(SyslogSeverity severity, const char* safeTag, const char* message);
     __attribute__((noinline)) void formatAndEnqueue(SyslogSeverity severity, const char* tag, const char* format, va_list args);
     void pushToBufferLocked(uint8_t sev, const char* tag, const char* msg);
     TransmitResult transmitUDP(const SyslogItem& item);

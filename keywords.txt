@@ -9,6 +9,7 @@ SyslogProtocol	KEYWORD1
 # Methods (KEYWORD2)
 #######################################
 begin	KEYWORD2
+end	KEYWORD2
 send	KEYWORD2
 log	KEYWORD2
 vlog	KEYWORD2
@@ -22,12 +23,17 @@ logI	KEYWORD2
 logD	KEYWORD2
 processBuffer	KEYWORD2
 setAutoFlush	KEYWORD2
+setLogLevel	KEYWORD2
+getLogLevel	KEYWORD2
 setSerial	KEYWORD2
 setProcId	KEYWORD2
 setStructuredData	KEYWORD2
 setSequenceEnabled	KEYWORD2
 resetSequence	KEYWORD2
 getSequenceNumber	KEYWORD2
+getBufferedCount	KEYWORD2
+getDroppedCount	KEYWORD2
+resetDroppedCount	KEYWORD2
 
 #######################################
 # Macros (KEYWORD2)

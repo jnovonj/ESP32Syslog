@@ -2,6 +2,30 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.6.0] - 2026-12-24
+
+### Added
+- **Runtime Severity Filter (`setLogLevel()` / `getLogLevel()`):** Dynamically filters messages (`SYSLOG_EMERG = 0` .. `SYSLOG_DEBUG = 7`, default `SYSLOG_DEBUG`) before `vsnprintf()`, buffering, Stream mirroring, or UDP transmission.
+- **Queue & Drop Telemetry (`getBufferedCount()`, `getDroppedCount()`, `resetDroppedCount()`):** Exposes current offline buffer depth and cumulative count of messages dropped due to buffer overflow or permanent formatting errors.
+- **Clean Shutdown (`end(bool clearBuffer = false)`):** Releases the UDP socket and pauses logging until `begin()` is called again, with an option to preserve or discard buffered messages.
+- **Destructor & Non-Copyable Guards:** Added `~ESP32Syslog()` to release the UDP socket and FreeRTOS mutexes cleanly, and deleted copy constructor / copy assignment to prevent accidental shallow copies.
+- **Compile-Time Buffer/Size Guards:** Added `#error` checks for `SYSLOG_BUFFER_SIZE < 1` and `SYSLOG_MSG_MAX_LEN < 16`, plus a `#warning` when `SYSLOG_MSG_MAX_LEN > 1100` (ESP32 `WiFiUDP` 1460-byte TX buffer limit).
+
+### Changed
+- **Zero-Heap & Thread-Safe `Stream` Mirroring:** Replaced `Stream::printf()` (which could `malloc()` in Arduino-ESP32 `Print::printf` for lines > 63 bytes) with direct `write()`/`print()` calls protected by a dedicated static `_serialMutex`. Calling `setSerial(nullptr)` now waits for any in-flight write to finish before returning.
+- **Strict RFC 5424 §6.3 `STRUCTURED-DATA` Validation:** Upgraded `setStructuredData()` to validate full `SD-ELEMENT` grammar (`SD-ID`, `PARAM-NAME`, quoted `PARAM-VALUE`, `\"`/`\\`/`\]` escapes, no spaces between elements) before acquiring `_mutex`.
+- **Locale-Independent RFC 3164 Timestamps:** Replaced `strftime("%b", ...)` with a fixed English month table so RFC 3164 timestamps remain compliant even if the application calls `setlocale()`.
+- **Multicore Memory Visibility:** Switched internal state flags (`_isInitialized`, `_autoFlush`, `_seqNumEnabled`) from `volatile bool` to `std::atomic<bool>`.
+- **Widened `processBuffer()` Counter:** Changed `processBuffer(size_t maxMessages = 0)` and internal `sentCount` from `uint8_t` to `size_t`.
+
+### Fixed
+- **Pre-`begin()` Configuration Preserved:** Removed redundant reset of `_procId` and `_structuredData` inside `begin()` so values configured before `begin()` are no longer overwritten.
+- **Consistent `Stream` Mirroring in `send()`:** Unified `send()` and `formatAndEnqueue()` through `enqueueAndMirror()` so `send()` also mirrors to the configured `Stream`.
+- **Offline-Only Destination Guard:** Skipped UDP socket binding and transmission when `_serverIp == 0.0.0.0` or `_port == 0`, even when Wi-Fi is connected.
+- **Batch Flush Overflow (> 255 Messages):** Fixed premature exit in `processBuffer(0)` caused by `uint8_t sentCount` wrapping to `0` at 256 messages.
+- **`vsnprintf()` Error Safety:** Handled negative return values from `vsnprintf()` in `formatAndEnqueue()` by forcing a valid empty string.
+- **Repository Hygiene:** Removed obsolete tracked archive `ESP32Syslog-1.5.0.tar.gz` and updated `.gitignore`.
+
 ## [1.5.1] - 2026-12-02
 
 ### Added
